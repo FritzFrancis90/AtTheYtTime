@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 import xml.etree.ElementTree as ET
 from podtube.services.feed import (
     PodcastFeed,
@@ -115,6 +115,37 @@ class TestFeed(unittest.TestCase):
                 itunes_image_href,
                 f"https://{bucket}.s3.amazonaws.com/UC123/cover.jpg?X-Amz-Signature=sig123&Expires=3600",
             )
+
+    def test_add_episode_populates_size_from_local_file_and_preserves_length_on_merge(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            base_dir = Path(tmp_dir)
+            mp3_file = base_dir / "ep1.mp3"
+            mp3_file.write_bytes(b"x" * 12345)
+
+            with patch("podtube.services.feed.podgen.Media.populate_duration_from"):
+                old_feed = PodcastFeed("Size Test", save_location=base_dir)
+                old_feed.AddEpisode(
+                    "https://example.com/UC123/ep1.mp3",
+                    datetime(2026, 11, 1, 12, 0, 0, tzinfo=timezone.utc),
+                    "Episode 1",
+                    "Desc",
+                    localFileLocation=str(mp3_file),
+                )
+                rel_path = old_feed.ExportFeed("UC123", save_location=base_dir)
+                exported_xml_path = base_dir / rel_path
+                item = ET.parse(exported_xml_path).getroot()[0].find("item")
+                self.assertEqual(item.find("enclosure").attrib["length"], "12345")
+
+                merged_dir = base_dir / "merged"
+                new_feed = PodcastFeed("Size Test", save_location=merged_dir)
+                add_old_episodes_to_new_feed(exported_xml_path, new_feed)
+                merged_rel_path = new_feed.ExportFeed("UC123", save_location=merged_dir)
+                merged_item = (
+                    ET.parse(merged_dir / merged_rel_path).getroot()[0].find("item")
+                )
+                self.assertEqual(
+                    merged_item.find("enclosure").attrib["length"], "12345"
+                )
 
 
 if __name__ == "__main__":

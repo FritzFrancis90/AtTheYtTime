@@ -14,6 +14,19 @@ from podtube.services.artwork import ImageEditor
 
 logger = logging.getLogger(__name__)
 
+UNPLAYABLE_LIVE_STATUSES = ("is_live", "is_upcoming", "post_live")
+UPCOMING_LIVE_ERROR_PATTERNS = (
+    "this live event will begin",
+    "premieres in",
+    "live event will begin",
+)
+
+
+def _reject_livestream(info: dict, *, incomplete: bool = False) -> Optional[str]:
+    if info.get("is_live") or info.get("live_status") in UNPLAYABLE_LIVE_STATUSES:
+        return f"Skipping livestream (live_status={info.get('live_status')})"
+    return None
+
 
 class Channel:
     def __init__(self, data: dict):
@@ -62,6 +75,8 @@ class Channel:
         }
 
     def FilterVideosByLength(self, video) -> bool:
+        if video.duration is None:
+            return True
         if video.duration > self.maxLength and self.maxLength > 0:
             logger.debug(
                 "Skipping [%s] %s: duration (%ss) exceeds limit (%ss)",
@@ -74,10 +89,12 @@ class Channel:
         return True
 
     def FilterVideosByIncludedTitle(self, video) -> bool:
-        if len(self.includePhrases) == 1 and self.includePhrases[0] == "":
+        phrases = [p.strip() for p in self.includePhrases if p.strip()]
+        if not phrases:
             return True
-        for phrase in self.includePhrases:
-            if phrase in video.Title:
+        title_lower = video.Title.lower()
+        for phrase in phrases:
+            if phrase.lower() in title_lower:
                 return True
         logger.debug(
             "Skipping [%s] %s: title does not match included keywords %s",
@@ -88,10 +105,12 @@ class Channel:
         return False
 
     def FilterVideosByExcludedTitle(self, video) -> bool:
-        if len(self.excludePhrases) == 1 and self.excludePhrases[0] == "":
+        phrases = [p.strip() for p in self.excludePhrases if p.strip()]
+        if not phrases:
             return True
-        for phrase in self.excludePhrases:
-            if phrase in video.Title:
+        title_lower = video.Title.lower()
+        for phrase in phrases:
+            if phrase.lower() in title_lower:
                 logger.debug(
                     "Skipping [%s] %s: title matched excluded keyword '%s'",
                     video.ID,
@@ -149,6 +168,8 @@ class Video:
         self.fileLocation = ""
         self.alreadyLoaded = 0
         self.isValidDownload = 1
+        self.isLive = False
+        self.metadataLoaded = False
 
         if ns is not None:
             # Initialized from XML feed entry (XMLVideo)
@@ -160,7 +181,8 @@ class Video:
                 or "no description"
             )
             self.datePublished = item.find("atom:published", ns).text
-            self.duration = 999
+            self.duration = None
+            self.metadataLoaded = False
             self.thumbnailURL = (
                 item.find("media:group", ns).find("media:thumbnail", ns).attrib["url"]
             )
@@ -172,11 +194,15 @@ class Video:
             self.Title = item["snippet"]["title"]
             self.description = item["snippet"]["description"]
             self.datePublished = item["snippet"]["publishedAt"]
-            if item["snippet"]["liveBroadcastContent"] == "none":
-                self.duration = isodate.parse_duration(
-                    item["contentDetails"]["duration"]
-                ).total_seconds()
+            self.metadataLoaded = True
+            live_content = item["snippet"].get("liveBroadcastContent", "none")
+            if live_content == "none":
+                raw_dur = item.get("contentDetails", {}).get("duration")
+                self.duration = (
+                    isodate.parse_duration(raw_dur).total_seconds() if raw_dur else 0
+                )
             else:
+                self.isLive = True
                 self.isValidDownload = 0
                 self.duration = 0
             if "maxres" in item["snippet"]["thumbnails"].keys():
@@ -185,6 +211,74 @@ class Video:
             else:
                 self.thumbnailURL = item["snippet"]["thumbnails"]["high"]["url"]
                 self.formattedArtwork = item["snippet"]["thumbnails"]["high"]["url"]
+
+    def PopulateMetadata(self, proxy_url: Optional[str] = None) -> bool:
+        """Fetch duration and live status via yt-dlp without downloading audio."""
+        if self.metadataLoaded:
+            return True
+
+        meta_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "geo_bypass": True,
+            "logger": YtDlpLogger(logger),
+        }
+        if proxy_url:
+            meta_opts["proxy"] = proxy_url
+
+        with youtube_dl.YoutubeDL(meta_opts) as ydl:
+            try:
+                info = ydl.extract_info(
+                    f"https://www.youtube.com/watch?v={self.ID}", download=False
+                )
+            except Exception as exc:
+                msg = str(exc).lower()
+                if any(pattern in msg for pattern in UPCOMING_LIVE_ERROR_PATTERNS):
+                    logger.info(
+                        "Skipping [%s] %s: upcoming livestream/premiere",
+                        self.ID,
+                        self.Title,
+                    )
+                    self.isLive = True
+                    self.isValidDownload = 0
+                    self.duration = 0
+                    self.metadataLoaded = True
+                    return True
+                logger.error(
+                    "Failed to fetch metadata for [%s] %s: %s",
+                    self.ID,
+                    self.Title,
+                    exc,
+                )
+                return False
+
+        if info is None:
+            logger.error(
+                "Failed to fetch metadata for [%s] %s: empty info response",
+                self.ID,
+                self.Title,
+            )
+            return False
+
+        if info.get("is_live") or info.get("live_status") in UNPLAYABLE_LIVE_STATUSES:
+            logger.info(
+                "Skipping [%s] %s: livestream (live_status=%s)",
+                self.ID,
+                self.Title,
+                info.get("live_status"),
+            )
+            self.isLive = True
+            self.isValidDownload = 0
+            self.duration = 0
+            self.metadataLoaded = True
+            return True
+
+        raw_duration = info.get("duration")
+        if raw_duration is not None:
+            self.duration = float(raw_duration)
+        self.metadataLoaded = True
+        return True
 
     def DownloadVideoAsAudio(
         self,
@@ -210,6 +304,7 @@ class Video:
             "outtmpl": str(base_dir / f"{self.ID}.%(ext)s"),
             "logger": YtDlpLogger(logger),
             "noprogress": True,
+            "match_filter": _reject_livestream,
             "postprocessors": [
                 {
                     "key": "FFmpegExtractAudio",
@@ -233,6 +328,14 @@ class Video:
                 ydl.download(["https://www.youtube.com/watch?v=" + self.ID])
             except Exception as exc:
                 logger.error("Failed to download [%s] %s: %s", self.ID, self.Title, exc)
+                return False
+            if not mp3_path.exists():
+                logger.warning(
+                    "Skipping [%s] %s: audio file was not downloaded (filtered/livestream)",
+                    self.ID,
+                    self.Title,
+                )
+                self.isValidDownload = 0
                 return False
             metatag = EasyID3(str(mp3_path))
             metatag["title"] = self.Title

@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
+import xml.etree.ElementTree as ET
 from podtube.config import AppConfig
 from podtube.models import Channel, Video
 from podtube.pipeline import (
@@ -30,6 +31,38 @@ def _make_test_config(tmp_path: Path) -> AppConfig:
         aws_bucket_name="test-bucket",
         aws_bucket_location="https://s3-{0}.amazonaws.com/{1}/{2}",
     )
+
+
+XML_NS = {
+    "atom": "http://www.w3.org/2005/Atom",
+    "yt": "http://www.youtube.com/xml/schemas/2015",
+    "media": "http://search.yahoo.com/mrss/",
+}
+
+
+def _make_xml_video(
+    video_id: str,
+    title: str,
+    published: str = "2026-10-20T14:30:00+00:00",
+) -> Video:
+    xml_doc = f"""
+    <feed xmlns="http://www.w3.org/2005/Atom"
+          xmlns:yt="http://www.youtube.com/xml/schemas/2015"
+          xmlns:media="http://search.yahoo.com/mrss/">
+      <entry>
+        <yt:videoId>{video_id}</yt:videoId>
+        <title>{title}</title>
+        <published>{published}</published>
+        <author><name>Test Creator</name></author>
+        <media:group>
+          <media:description>Show notes</media:description>
+          <media:thumbnail url="https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"/>
+        </media:group>
+      </entry>
+    </feed>
+    """
+    entry = ET.fromstring(xml_doc).find("atom:entry", XML_NS)
+    return Video(entry, XML_NS)
 
 
 class TestPipeline(unittest.TestCase):
@@ -199,6 +232,93 @@ class TestPipeline(unittest.TestCase):
                 stats = run_sync(cfg, dry_run=False, update_timestamp=True)
 
                 self.assertEqual(stats.failed_downloads, 1)
+                mock_update_ts.assert_not_called()
+
+    def test_run_sync_skips_rss_livestream_and_over_limit_videos_without_error(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            base_dir = Path(tmp_dir)
+            cfg = _make_test_config(base_dir)
+            ch = Channel(
+                {
+                    "channel_id": "UC123",
+                    "channel_name": "Test Channel",
+                    "active": True,
+                    "minute_limit": 10,
+                    "include_keywords": "",
+                    "exclude_keywords": "",
+                }
+            )
+            v_live = _make_xml_video("v_live", "Live Stream")
+            v_long = _make_xml_video("v_long", "Long Episode")
+            v_ok = _make_xml_video("v_ok", "Short Episode")
+
+            def mark_live(proxy_url=None):
+                v_live.isValidDownload = 0
+                v_live.isLive = True
+                v_live.metadataLoaded = True
+                return True
+
+            def mark_long(proxy_url=None):
+                v_long.duration = 900.0
+                v_long.metadataLoaded = True
+                return True
+
+            def mark_ok(proxy_url=None):
+                v_ok.duration = 300.0
+                v_ok.metadataLoaded = True
+                return True
+
+            v_live.PopulateMetadata = MagicMock(side_effect=mark_live)
+            v_long.PopulateMetadata = MagicMock(side_effect=mark_long)
+            v_ok.PopulateMetadata = MagicMock(side_effect=mark_ok)
+
+            with patch("podtube.pipeline.get_channels", return_value=[ch]), patch(
+                "podtube.pipeline.VideoQuery"
+            ) as mock_vq_cls, patch("podtube.pipeline.AWSStorage") as mock_s3_cls:
+                mock_vq_cls.return_value.GetVideosFromChannel.return_value = [
+                    v_live,
+                    v_long,
+                    v_ok,
+                ]
+                mock_s3_cls.return_value.FileExists.return_value = False
+
+                stats = run_sync(cfg, dry_run=True, update_timestamp=False)
+
+                self.assertEqual([v.ID for v in ch.videoList], ["v_ok"])
+                self.assertEqual(stats.channels_with_new_videos, 1)
+                self.assertEqual(stats.failed_downloads, 0)
+                self.assertEqual(stats.channel_errors, 0)
+
+    def test_run_sync_counts_metadata_error_as_failed_download_and_skips_timestamp(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            base_dir = Path(tmp_dir)
+            cfg = _make_test_config(base_dir)
+            ch = Channel(
+                {
+                    "channel_id": "UC123",
+                    "channel_name": "Test Channel",
+                    "active": True,
+                    "minute_limit": 0,
+                    "include_keywords": "",
+                    "exclude_keywords": "",
+                }
+            )
+            v_err = _make_xml_video("v_err", "Blocked Metadata Video")
+            v_err.PopulateMetadata = MagicMock(return_value=False)
+            v_err.DownloadVideoAsAudio = MagicMock()
+
+            with patch("podtube.pipeline.get_channels", return_value=[ch]), patch(
+                "podtube.pipeline.VideoQuery"
+            ) as mock_vq_cls, patch("podtube.pipeline.AWSStorage") as mock_s3_cls, patch(
+                "podtube.pipeline.update_previous_run"
+            ) as mock_update_ts:
+                mock_vq_cls.return_value.GetVideosFromChannel.return_value = [v_err]
+                mock_s3_cls.return_value.FileExists.return_value = False
+
+                stats = run_sync(cfg, dry_run=False, update_timestamp=True)
+
+                self.assertEqual(stats.failed_downloads, 1)
+                v_err.DownloadVideoAsAudio.assert_not_called()
                 mock_update_ts.assert_not_called()
 
 

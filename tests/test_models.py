@@ -201,6 +201,182 @@ class TestModels(unittest.TestCase):
                 self.assertFalse(result)
                 self.assertEqual(captured_opts.get("proxy"), proxy)
 
+    def test_xml_video_starts_with_unknown_duration_and_passes_initial_length_filter(self):
+        root = ET.fromstring(SAMPLE_XML_ENTRY)
+        entry = root.find("atom:entry", XML_NS)
+        video = Video(entry, XML_NS)
+
+        self.assertIsNone(video.duration)
+        self.assertFalse(video.metadataLoaded)
+
+        ch = Channel(make_channel_row(**{"Minute Limit Per Video": "10"}))
+        self.assertTrue(ch.FilterVideosByLength(video))
+
+    def test_populate_metadata_skips_active_and_upcoming_livestreams(self):
+        root = ET.fromstring(SAMPLE_XML_ENTRY)
+        entry = root.find("atom:entry", XML_NS)
+
+        cases = [
+            (
+                {"is_live": True, "live_status": "is_live", "duration": None},
+                None,
+            ),
+            (
+                {"is_live": False, "live_status": "is_upcoming", "duration": None},
+                None,
+            ),
+            (
+                None,
+                RuntimeError("This live event will begin in 2 hours."),
+            ),
+        ]
+
+        for info_response, side_effect in cases:
+            video = Video(entry, XML_NS)
+
+            class FakeYDL:
+                def __init__(self, opts):
+                    self.opts = opts
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    pass
+
+                def extract_info(self, url, download=False):
+                    if side_effect is not None:
+                        raise side_effect
+                    return info_response
+
+            with patch("podtube.models.youtube_dl.YoutubeDL", FakeYDL):
+                result = video.PopulateMetadata()
+                self.assertTrue(result)
+                self.assertEqual(video.isValidDownload, 0)
+                self.assertTrue(video.isLive)
+                self.assertTrue(video.metadataLoaded)
+
+    def test_populate_metadata_populates_duration_for_rss_video(self):
+        root = ET.fromstring(SAMPLE_XML_ENTRY)
+        entry = root.find("atom:entry", XML_NS)
+        video = Video(entry, XML_NS)
+
+        class FakeYDL:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def extract_info(self, url, download=False):
+                return {"is_live": False, "live_status": "not_live", "duration": 1500}
+
+        with patch("podtube.models.youtube_dl.YoutubeDL", FakeYDL):
+            result = video.PopulateMetadata()
+            self.assertTrue(result)
+            self.assertEqual(video.duration, 1500.0)
+            self.assertEqual(video.isValidDownload, 1)
+            self.assertTrue(video.metadataLoaded)
+
+        ch = Channel(make_channel_row(**{"Minute Limit Per Video": "20"}))
+        ch.videoList = [video]
+        ch.ApplyFilters()
+        self.assertEqual(ch.videoList, [])
+
+    def test_populate_metadata_returns_false_on_non_live_error(self):
+        root = ET.fromstring(SAMPLE_XML_ENTRY)
+        entry = root.find("atom:entry", XML_NS)
+        video = Video(entry, XML_NS)
+
+        class FakeYDL:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def extract_info(self, url, download=False):
+                raise RuntimeError("Sign in to confirm you're not a bot")
+
+        with patch("podtube.models.youtube_dl.YoutubeDL", FakeYDL):
+            self.assertFalse(video.PopulateMetadata())
+
+    def test_download_video_as_audio_configures_livestream_match_filter(self):
+        vid = Video(make_api_video_item(video_id="vid_live_guard"))
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            base_dir = Path(tmp_dir)
+            captured_opts = {}
+
+            class FakeYDL:
+                def __init__(self, opts):
+                    captured_opts.update(opts)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    pass
+
+                def download(self, urls):
+                    raise RuntimeError("stop after checking opts")
+
+            with patch("podtube.models.youtube_dl.YoutubeDL", FakeYDL):
+                vid.DownloadVideoAsAudio(base_dir, "UC123")
+
+            match_filter = captured_opts.get("match_filter")
+            self.assertTrue(callable(match_filter))
+            self.assertIsInstance(
+                match_filter({"is_live": True, "live_status": "is_live"}), str
+            )
+            self.assertIsInstance(
+                match_filter({"is_live": False, "live_status": "is_upcoming"}), str
+            )
+            self.assertIsInstance(
+                match_filter({"is_live": False, "live_status": "post_live"}), str
+            )
+            self.assertIsNone(
+                match_filter({"is_live": False, "live_status": "not_live"})
+            )
+            self.assertIsNone(
+                match_filter({"is_live": False, "live_status": "was_live"})
+            )
+
+    def test_keyword_filters_are_case_insensitive_and_ignore_surrounding_whitespace(self):
+        ch = Channel(
+            make_channel_row(
+                **{
+                    "Key Words To Include": " Podcast , INTERVIEW ",
+                    "Key Words To Exclude": " Shorts , #SHORTS ",
+                }
+            )
+        )
+        v1 = Video(make_api_video_item(video_id="v1", title="daily podcast ep 1"))
+        v2 = Video(make_api_video_item(video_id="v2", title="Guest Interview Highlights"))
+        v3 = Video(make_api_video_item(video_id="v3", title="podcast clip #shorts"))
+        v4 = Video(make_api_video_item(video_id="v4", title="INTERVIEW SHORTS"))
+        v5 = Video(make_api_video_item(video_id="v5", title="Daily Vlog"))
+
+        ch.videoList = [v1, v2, v3, v4, v5]
+        ch.ApplyFilters()
+        self.assertEqual([v.ID for v in ch.videoList], ["v1", "v2"])
+
+        blank_ch = Channel(
+            make_channel_row(
+                **{
+                    "Key Words To Include": " , ",
+                    "Key Words To Exclude": " , ",
+                }
+            )
+        )
+        self.assertTrue(blank_ch.FilterVideosByIncludedTitle(v5))
+        self.assertTrue(blank_ch.FilterVideosByExcludedTitle(v5))
+
 
 if __name__ == "__main__":
     unittest.main()

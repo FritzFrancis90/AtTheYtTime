@@ -33,10 +33,18 @@ class PodcastFeed:
         Title: str,
         Description: str,
         localFileLocation: str = None,
+        size: Optional[int] = None,
     ):
+        if size is not None:
+            media_size = int(size)
+        elif localFileLocation is not None and Path(localFileLocation).exists():
+            media_size = Path(localFileLocation).stat().st_size
+        else:
+            media_size = 0
+
         ep = podgen.Episode(
             title=Title,
-            media=podgen.Media(filelocation),
+            media=podgen.Media(filelocation, size=media_size),
             publication_date=datePublished,
             summary=Description,
         )
@@ -62,7 +70,10 @@ def add_old_episodes_to_new_feed(old_feed_path: Union[str, Path], new_feed: Podc
     """Parse an existing RSS feed XML and carry over its episodes to the new feed."""
     for item in ET.parse(str(old_feed_path)).getroot()[0].iter("item"):
         itemTitle = item.find("title").text
-        itemURL = item.find("enclosure").attrib["url"]
+        enclosure = item.find("enclosure")
+        itemURL = enclosure.attrib["url"]
+        raw_length = enclosure.attrib.get("length")
+        itemSize = int(raw_length) if raw_length and raw_length.isdigit() else 0
         itemPublishedDate = item.find("pubDate").text
         if item.find("description") is None:
             itemDescription = "No description"
@@ -73,6 +84,7 @@ def add_old_episodes_to_new_feed(old_feed_path: Union[str, Path], new_feed: Podc
             datetime.strptime(itemPublishedDate, "%a, %d %b %Y %H:%M:%S %z"),
             itemTitle,
             itemDescription,
+            size=itemSize,
         )
 
 

@@ -126,6 +126,18 @@ def run_sync(
             assign_already_loaded(channel, server)
             channel.ApplyFilters()
 
+            if len(channel.videoList) > 0:
+                needs_metadata = [
+                    v for v in channel.videoList if not getattr(v, "metadataLoaded", True)
+                ]
+                if needs_metadata:
+                    for video in needs_metadata:
+                        metadata_ok = video.PopulateMetadata(proxy_url=config.proxy_url)
+                        if not metadata_ok:
+                            video.isValidDownload = 0
+                            stats.failed_downloads += 1
+                    channel.ApplyFilters()
+
             if len(channel.videoList) == 0:
                 logger.debug(
                     "%s (%s): %d video(s) since cutoff, 0 new after filters.",
